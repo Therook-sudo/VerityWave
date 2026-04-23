@@ -1,0 +1,134 @@
+name: Verity Wave CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  # ─── Test ─────────────────────────────────────────────────────
+  test:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        run: cd backend && npm ci
+
+      - name: Run backend tests
+        run: cd backend && npm test
+        env:
+          NODE_ENV: test
+          MODEL_VERSION: 2.1.0
+
+  # ─── Build ────────────────────────────────────────────────────
+  build:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build frontend
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+
+      - name: Build backend Docker image
+        run: docker build -t verity-wave-backend:${{ github.sha }} ./backend
+
+      - name: Build frontend Docker image
+        run: docker build -t verity-wave-frontend:${{ github.sha }} ./frontend
+
+      - name: Verify backend container starts
+        run: |
+          docker run -d --name test-backend \
+            -e PORT=3001 \
+            -e NODE_ENV=test \
+            -e MODEL_VERSION=2.1.0 \
+            -p 3001:3001 \
+            verity-wave-backend:${{ github.sha }}
+          sleep 5
+          curl -f http://localhost:3001/health || exit 1
+          docker stop test-backend
+
+  # ─── Deploy ───────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Render
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Trigger Render deploy
+        run: |
+          echo "Deploying to Render..."
+          curl -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}" \
+            --fail \
+            --silent \
+            --show-error
+          echo "Deploy triggered successfully!"
+
+  # ─── Model Validation (MLOps) ─────────────────────────────────
+  model-validation:
+    name: Model Validation (MLOps)
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        run: cd backend && npm ci
+
+      - name: Validate model registry
+        run: |
+          cd backend
+          node -e "
+            const { listModels, getActiveModel } = require('./src/mlops/model-registry');
+            const models = listModels();
+            const active = getActiveModel();
+            console.log('=== Model Registry Validation ===');
+            console.log('Total versions:', models.length);
+            console.log('Active model:', active.version, '-', active.name);
+            console.log('Accuracy:', (active.metrics.accuracy * 100).toFixed(1) + '%');
+            console.log('AUC-ROC:', (active.metrics.auc * 100).toFixed(1) + '%');
+            
+            // Fail if accuracy drops below threshold
+            if (active.metrics.accuracy < 0.90) {
+              console.error('ERROR: Model accuracy below 90% threshold!');
+              process.exit(1);
+            }
+            console.log('✅ Model validation passed');
+          "
+        env:
+          MODEL_VERSION: 2.1.0
